@@ -2,7 +2,7 @@ name: Build OrcaNet.exe
 
 # Laptop access band hai, is liye exe GitHub ke windows-latest runner par banti hai.
 # Zaroori repo files (parent ko upload karni hain agar repo me na hon):
-#   windows/OrcaNet.pyw, server.py
+#   windows/OrcaNet.pyw, windows/OrcaNet.iss, server.py
 # WireGuard binaries ka masla:
 #   vendor/wireguard.exe aur vendor/wg.exe repo me nahi hain (proprietary-ish
 #   redistribution check baki hai). Workflow official WireGuard installer
@@ -14,6 +14,7 @@ on:
   push:
     paths:
       - "windows/OrcaNet.pyw"
+      - "windows/OrcaNet.iss"
       - "server.py"
       - ".github/workflows/build-exe.yml"
 
@@ -55,9 +56,29 @@ jobs:
             --hidden-import glob --hidden-import hashlib --hidden-import hmac --hidden-import http.server `
             --add-data "server.py;." @extra windows/OrcaNet.pyw
 
-      - name: Upload exe artifact
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe nahi mila: $iscc" }
+          Write-Host "Inno Setup ready: $iscc"
+
+      - name: Build OrcaNet-Setup.exe installer
+        shell: pwsh
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" windows\OrcaNet.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile fail: $LASTEXITCODE" }
+          Get-ChildItem dist\OrcaNet.exe, dist\OrcaNet-Setup.exe |
+            Select-Object Name, Length
+
+      - name: Upload exe + installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OrcaNet-exe
-          path: dist/OrcaNet.exe
+          name: OrcaNet-windows
+          path: |
+            dist/OrcaNet.exe
+            dist/OrcaNet-Setup.exe
           if-no-files-found: error
