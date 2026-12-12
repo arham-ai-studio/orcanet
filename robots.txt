@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://arham-ai-studio.github.io/orcanet/sitemap.xml
