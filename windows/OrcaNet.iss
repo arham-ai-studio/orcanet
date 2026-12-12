@@ -88,6 +88,6 @@ begin
 end;
 
 // Note: uninstall sirf program hatata hai. Account/device data
-; %APPDATA%\OrcaNet me rehta hai taake reinstall par wahi device
-; entry reuse ho (duplicate na bane). Pura saaf karna ho to wo
-; folder haath se delete karo.
+// %APPDATA%\OrcaNet me rehta hai taake reinstall par wahi device
+// entry reuse ho (duplicate na bane). Pura saaf karna ho to wo
+// folder haath se delete karo.
