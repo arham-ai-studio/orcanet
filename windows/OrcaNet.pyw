@@ -13,7 +13,7 @@ DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
 APP_NAME = "Orca Net"
 TUNNEL_NAME = "Orca Net"
 LEGACY_TUNNEL_NAME = "OrcaNet"
-APP_VERSION = "1.8"
+APP_VERSION = "1.9"
 DOWNLOAD_PAGE = "https://arham-ai-studio.github.io/orcanet/"
 WG_CANDIDATES = [
     r"C:\Program Files\WireGuard\wireguard.exe",
@@ -832,19 +832,6 @@ def main():
     check_btn.pack(fill="x", pady=(0,10), ipady=6)
     add_log("Orca Net started")
     do_update_check()  # startup par khud check, naya ho to button ajayega
-    # Ad banner neeche, pic jaisa full-width strip
-    ad = tk.Label(root, text="📣  Orca Net — free forever", bg=CARD, fg=MUTED,
-                  font=("Segoe UI", 11), cursor="hand2", pady=12,
-                  highlightbackground=BORDER, highlightthickness=1)
-    ad.pack(fill="x", side="bottom", padx=28, pady=(10,18))
-    def load_ad():
-        try:
-            a = api(server_e.get().strip(), "/api/ad")
-            root.after(0, lambda: ad.config(text="📣  Ad · " + a.get("text", "")))
-            if a.get("url"): ad.bind("<Button-1>", lambda e: webbrowser.open(a["url"]))
-        except Exception: pass
-        root.after(60000, lambda: threading.Thread(target=load_ad, daemon=True).start())
-    threading.Thread(target=load_ad, daemon=True).start()
     # --- Background tray (close = tray, exit = tray menu) ---
     def _tray():
         try:
