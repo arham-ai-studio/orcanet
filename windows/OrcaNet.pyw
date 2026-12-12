@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""OrcaNet for Windows - one-click mesh VPN client.
+Free / $0 build: Python stdlib GUI + official WireGuard for Windows
+(free) tunnel service. No paid anything."""
+import base64, glob, urllib.error, hashlib, hmac, http.server, importlib.util, json, os, platform, secrets, shutil, socket, subprocess, sys, threading, time, urllib.request, webbrowser
+
+APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "OrcaNet")
+STATE_PATH = os.path.join(APP_DIR, "state.json")
+CONF_PATH = os.path.join(APP_DIR, "OrcaNet.conf")
+LISTEN_PORT = 51820
+DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
+APP_VERSION = "1.2"
+WG_CANDIDATES = [
+    r"C:\Program Files\WireGuard\wireguard.exe",
+    r"C:\Program Files (x86)\WireGuard\wireguard.exe",
+]
+
+# --- X25519 WireGuard keys (pure python) ---
+_P = 2**255 - 19
+def _x25519(scalar):
+    k = bytearray(scalar); k[0] &= 248; k[31] &= 127; k[31] |= 64
+    n = int.from_bytes(k, "little")
+    x1, x2, z2, x3, z3, swap = 9, 1, 0, 9, 1, 0
+    for t in range(254, -1, -1):
+        bit = (n >> t) & 1; swap ^= bit
+        if swap: x2, x3 = x3, x2; z2, z3 = z3, z2
+        swap = bit
+        A = (x2 + z2) % _P; AA = A * A % _P; B = (x2 - z2) % _P; BB = B * B % _P
+        E = (AA - BB) % _P; C = (x3 + z3) % _P; D = (x3 - z3) % _P
+        DA = D * A % _P; CB = C * B % _P
+        x3 = (DA + CB) ** 2 % _P; z3 = x1 * (DA - CB) ** 2 % _P
+        x2 = AA * BB % _P; z2 = E * (AA + 121665 * E) % _P
+    if swap: x2, x3 = x3, x2; z2, z3 = z3, z2
+    return (x2 * pow(z2, _P - 2, _P) % _P).to_bytes(32, "little")
+
+def keypair():
+    priv = bytearray(secrets.token_bytes(32))
+    priv[0] &= 248; priv[31] &= 127; priv[31] |= 64
+    return (base64.b64encode(bytes(priv)).decode(),
+            base64.b64encode(_x25519(bytes(priv))).decode())
+
+# --- server API ---
+def api(server, path, data=None, token=None):
+    req = urllib.request.Request(
+        server.rstrip("/") + path,
+        data=json.dumps(data).encode() if data is not None else None,
+        headers={"Content-Type": "application/json",
+                 **({"Authorization": f"Bearer {token}"} if token else {})},
+        method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read() or b"{}").get("error") or f"Server error {e.code}"
+        except Exception:
+            msg = f"Server error {e.code}"
+        raise RuntimeError(msg)
+    except (TimeoutError, socket.timeout):
+        raise RuntimeError("Server is taking too long. Please try again.")
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, (TimeoutError, socket.timeout)) or "timed out" in str(e.reason).lower():
+            raise RuntimeError("Server is taking too long. Please try again.")
+        raise RuntimeError("Could not reach the server. Check your internet, wait 30 seconds, then try again.")
+
+def register(server, name, network_code=None, account_token=None):
+    os.makedirs(APP_DIR, exist_ok=True)
+    if os.path.exists(STATE_PATH):
+        state = json.load(open(STATE_PATH))
+    else:
+        priv, pub = keypair()
+        state = {"private_key": priv, "public_key": pub}
+    state["server"] = server
+    try:
+        endpoint = f"{api(server, '/api/whoami')['ip']}:{LISTEN_PORT}"
+    except Exception:
+        endpoint = None
+    res = api(server, "/api/register",
+              {"name": name, "public_key": state["public_key"], "endpoint": endpoint, "network_code": network_code or None, "account_token": account_token})
+    state.update({"id": res["id"], "ip": res["ip"], "name": res["name"]})
+    if res.get("token"):
+        state["token"] = res["token"]
+    with open(STATE_PATH, "w") as f:
+        json.dump(state, f, indent=2)
+    return state
+
+def wg_config(state, peers):
+    lines = ["[Interface]", f"PrivateKey = {state['private_key']}",
+             f"Address = {state['ip']}/32", f"ListenPort = {LISTEN_PORT}", ""]
+    for p in peers:
+        lines += ["[Peer]", f"# {p['name']}", f"PublicKey = {p['public_key']}",
+                  f"AllowedIPs = {p['ip']}/32"]
+        if p.get("endpoint"):
+            lines.append(f"Endpoint = {p['endpoint']}")
+        lines += ["PersistentKeepalive = 25", ""]
+    return "\n".join(lines)
+
+def find_wireguard(candidates=None):
+    bundled = bundled_wireguard()
+    if bundled:
+        return bundled
+    for c in (candidates or WG_CANDIDATES):
+        if os.path.exists(c):
+            return c
+    return None
+
+def tunnel_command(wg_exe, action, conf_path=CONF_PATH):
+    if action == "connect":
+        return [wg_exe, "/installtunnelservice", conf_path]
+    return [wg_exe, "/uninstalltunnelservice", "OrcaNet"]
+
+def run_admin(cmd):
+    """Run elevated (UAC prompt) - tunnel service needs admin."""
+    ps = "Start-Process -Verb RunAs -Wait -FilePath '{}' -ArgumentList {}".format(
+        cmd[0], ",".join("'{}'".format(a) for a in cmd[1:]))
+    return subprocess.run(["powershell", "-NoProfile", "-Command", ps]).returncode
+
+# --- standalone: bundled WireGuard + embedded server ---
+def resource_path(rel):
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, rel)
+
+def bundled_wireguard():
+    """Extract bundled wireguard.exe (standalone, no separate install)."""
+    src = resource_path(os.path.join("vendor", "wireguard.exe"))
+    if not os.path.exists(src):
+        return None
+    dest_dir = os.path.join(APP_DIR, "bin")
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, "wireguard.exe")
+    if not os.path.exists(dest) or os.path.getsize(dest) != os.path.getsize(src):
+        shutil.copyfile(src, dest)
+    wg = resource_path(os.path.join("vendor", "wg.exe"))
+    if os.path.exists(wg):
+        shutil.copyfile(wg, os.path.join(dest_dir, "wg.exe"))
+    return dest
+
+def start_host_server(port=8080):
+    """Run the coordination server inside this exe (standalone host)."""
+    try:  # production server already running (scheduled task) -> reuse it
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
+            if json.loads(r.read()).get("ok"):
+                return None
+    except Exception:
+        pass
+    spec = importlib.util.spec_from_file_location("ws_server", resource_path("server.py"))
+    mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    os.makedirs(APP_DIR, exist_ok=True)
+    httpd, relay, store = mod.make_server(port=port, db_path=os.path.join(APP_DIR, "orcanet.json"))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    threading.Thread(target=store.backup_loop, args=(60,), daemon=True).start()
+    return httpd
+
+# --- GUI ---
+BG="#0a0d12"; CARD="#11151d"; CARD2="#1a2130"; BORDER="#232d3d"; TEXT="#ffffff"; MUTED="#9aa7b8"; ACCENT="#2dd4bf"; ACCENT_D="#14b8a6"; RED="#f87171"; GREEN="#34d399"; PILL_BG="#14532d"
+def main():
+    import tkinter as tk
+    root = tk.Tk(); root.title("OrcaNet"); root.geometry("980x700"); root.minsize(900,640)
+    root.configure(bg=BG)
+    state = {"s": None, "stop": threading.Event()}
+    account = {"token": None, "email": None}
+
+    def card(parent, pady=(0,14)):
+        f = tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        f.pack(fill="x", pady=pady); return f
+    def label(parent, text, size=10, color=MUTED, bold=False, pady=(10,4)):
+        l = tk.Label(parent, text=text, bg=CARD, fg=color,
+                     font=("Segoe UI", size, "bold" if bold else "normal"))
+        l.pack(anchor="w", padx=20, pady=pady); return l
+    def entry(parent, show=None):
+        e = tk.Entry(parent, font=("Segoe UI", 12), bg=CARD2, fg=TEXT, insertbackground=TEXT,
+                     relief="flat", show=show or "", highlightbackground=BORDER, highlightthickness=1)
+        e.pack(fill="x", padx=20, pady=(0,10), ipady=8); return e
+    def btn(parent, text, cmd, primary=False, size=11):
+        b = tk.Button(parent, text=text, font=("Segoe UI", size, "bold"),
+                      bg=ACCENT if primary else CARD, fg="#04211c" if primary else ACCENT,
+                      activebackground=ACCENT_D if primary else CARD2, activeforeground=TEXT,
+                      relief="flat", cursor="hand2", command=cmd,
+                      highlightbackground=ACCENT if not primary else ACCENT, highlightthickness=1)
+        return b
+
+    # Header: logo + title + Connected pill with IP (pic wali look)
+    head = tk.Frame(root, bg=BG); head.pack(fill="x", padx=28, pady=(20,4))
+    tk.Label(head, text="🐋", font=("Segoe UI", 30), bg=BG, fg=ACCENT).pack(side="left", padx=(0,10))
+    tk.Label(head, text="OrcaNet", font=("Segoe UI", 32, "bold"), bg=BG, fg=TEXT).pack(side="left")
+    pill = tk.Label(head, text="● Disconnected", font=("Segoe UI", 11, "bold"),
+                    bg=CARD2, fg=MUTED, padx=16, pady=7)
+    pill.pack(side="left", padx=18, pady=8)
+    ip_label = tk.Label(head, text="", font=("Segoe UI", 12), bg=BG, fg=MUTED)
+    ip_label.pack(side="left", pady=8)
+    tk.Frame(root, bg=BORDER, height=1).pack(fill="x", padx=28, pady=(10,16))
+
+    # Two columns: left Account + This Device, right Devices
+    body = tk.Frame(root, bg=BG); body.pack(fill="both", expand=True, padx=28)
+    left = tk.Frame(body, bg=BG, width=400); left.pack(side="left", fill="y", padx=(0,20))
+    left.pack_propagate(False)
+    right = tk.Frame(body, bg=BG); right.pack(side="left", fill="both", expand=True)
+
+    # Account card
+    ac = card(left)
+    label(ac, "◉  Account", 16, TEXT, True, (18,8))
+    auth_form = tk.Frame(ac, bg=CARD); auth_form.pack(fill="x")
+    label(auth_form, "Email", pady=(4,4)); email_e = entry(auth_form)
+    label(auth_form, "Password", pady=(0,4)); pass_e = entry(auth_form, show="*")
+    logged_in = tk.Frame(ac, bg=CARD)  # login ke baad fields hat jayengi
+    label(logged_in, "Logged in as", 11, MUTED, False, (4,0))
+    logged_label = tk.Label(logged_in, text="", bg=CARD, fg=TEXT,
+                            font=("Segoe UI", 14, "bold"), wraplength=340, justify="left")
+    logged_label.pack(anchor="w", padx=20, pady=(0,10))
+    def do_logout():
+        account["token"] = account["email"] = None
+        pass_e.delete(0, "end")
+        logged_in.pack_forget()
+        auth_form.pack(fill="x")
+        say("Logged out. Log in to connect your devices.")
+    logout_btn = btn(logged_in, "Logout", do_logout)
+    logout_btn.pack(anchor="e", padx=20, pady=(0,16), ipady=7, ipadx=22)
+    # Status ACCOUNT card ke andar (galat password yahin red dikhega)
+    log = tk.Label(ac, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 11, "bold"),
+                   wraplength=350, justify="left")
+    log.pack(anchor="w", padx=20, pady=(0,16))
+    def say(msg, color=MUTED): log.config(text=msg, fg=color)
+    auth_busy = {"on": False}
+    def do_auth(path):
+        if auth_busy["on"]:
+            return  # spam click band
+        email, pw = email_e.get().strip(), pass_e.get()
+        if "@" not in email or "." not in email.split("@")[-1]:
+            say("❌ Enter a valid email, e.g. name@gmail.com", RED); return
+        if len(pw) < 6:
+            say("❌ Password must be at least 6 characters.", RED); return
+        auth_busy["on"] = True
+        clicked = login_btn if path.endswith("login") else signup_btn
+        for b in (login_btn, signup_btn):
+            b.config(state="disabled")
+        clicked.config(text="Please wait...")
+        say("Connecting to server...")
+        def done(msg, color, success=False):
+            auth_busy["on"] = False
+            login_btn.config(state="normal", text="Login")
+            signup_btn.config(state="normal", text="Sign up")
+            if success:
+                auth_form.pack_forget()  # email/password fields hat gaye
+                logged_label.config(text=account["email"] or "")
+                logged_in.pack(fill="x")
+            say(msg, color)
+        def work():
+            try:
+                r = api(server_e.get().strip(), path, {"email": email, "password": pw})
+                account["token"], account["email"] = r["account_token"], r["email"]
+                msg = ("✅ Account created. Now press Connect." if path.endswith("signup")
+                       else f"✅ Logged in as {r['email']}. Now press Connect.")
+                root.after(0, lambda m=msg: done(m, GREEN, success=True))
+            except Exception as e:
+                root.after(0, lambda e=e: done(f"❌ {e}", RED))
+        threading.Thread(target=work, daemon=True).start()
+    row = tk.Frame(auth_form, bg=CARD); row.pack(fill="x", padx=20, pady=(0,16))
+    login_btn = btn(row, "Login", lambda: do_auth("/api/login"), primary=True)
+    login_btn.pack(side="left", expand=True, fill="x", ipady=9, padx=(0,6))
+    signup_btn = btn(row, "Sign up", lambda: do_auth("/api/signup"))
+    signup_btn.pack(side="left", expand=True, fill="x", ipady=9, padx=(6,0))
+
+    # This Device card: PC name + storage bar + big Connect
+    dc = card(left)
+    label(dc, "▭  This Device", 13, MUTED, False, (18,0))
+    pc_name = socket.gethostname()
+    label(dc, pc_name, 17, TEXT, True, (2,10))
+    storage_label = label(dc, "Storage — checking...", 11, MUTED, False, (0,6))
+    bar = tk.Canvas(dc, height=6, bg=CARD2, highlightthickness=0)
+    bar.pack(fill="x", padx=20, pady=(0,6))
+    def draw_storage():
+        try:
+            usage = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
+            free, total = usage.free / 1e9, usage.total / 1e9
+            storage_label.config(text=f"⬡  Storage — Free {free:.0f} GB of {total:.0f} GB")
+            bar.delete("all"); bar.update_idletasks()
+            w = bar.winfo_width() or 360
+            bar.create_rectangle(0, 0, w, 6, fill=CARD2, outline="")
+            bar.create_rectangle(0, 0, w * (usage.used / usage.total), 6, fill=ACCENT, outline="")
+        except Exception:
+            storage_label.config(text="Storage — unavailable")
+    root.after(300, draw_storage)
+    # Advanced fields chhote, pic ki saaf look ke liye neeche
+    label(dc, "Device name (PC name)", 9, MUTED, False, (8,2)); name_e = entry(dc); name_e.insert(0, pc_name)
+    label(dc, "Server", 9, MUTED, False, (0,2)); server_e = entry(dc); server_e.insert(0, DEFAULT_SERVER)
+    label(dc, "Network code (leave empty)", 9, MUTED, False, (0,2)); net_e = entry(dc)
+
+    conn_busy = {"on": False}
+    connect_btn = btn(dc, "Connect", lambda: start_connect_or_disconnect(), primary=True, size=15)
+    connect_btn.pack(fill="x", padx=20, pady=(6,8), ipady=13)
+    conn_note = tk.Label(dc, text="", bg=CARD, fg=GREEN, font=("Segoe UI", 10))
+    conn_note.pack(pady=(0,14))
+    row2 = tk.Frame(dc, bg=CARD); row2.pack(fill="x", padx=20, pady=(0,16))
+    disconnect_btn = btn(row2, "Disconnect", lambda: start_disconnect())
+    disconnect_btn.pack(side="left", expand=True, fill="x", ipady=7, padx=(0,6))
+    refresh_btn = btn(row2, "Refresh peers", lambda: threading.Thread(target=lambda: refresh_peers(), daemon=True).start())
+    refresh_btn.pack(side="left", expand=True, fill="x", ipady=7, padx=(6,0))
+
+    # Devices card (right): naam / IP / Copy / Online dot
+    pc = card(right)
+    dev_head = tk.Frame(pc, bg=CARD); dev_head.pack(fill="x", padx=20, pady=(18,10))
+    tk.Label(dev_head, text="⧉  Devices", font=("Segoe UI", 17, "bold"), bg=CARD, fg=TEXT).pack(side="left")
+    online_pill = tk.Label(dev_head, text="0 Online", font=("Segoe UI", 10, "bold"),
+                           bg="#134e4a", fg=ACCENT, padx=12, pady=4)
+    online_pill.pack(side="left", padx=12)
+    peers_frame = tk.Frame(pc, bg=CARD); peers_frame.pack(fill="both", expand=True, padx=20, pady=(0,16))
+    def peers_message(text):
+        for w in peers_frame.winfo_children():
+            w.destroy()
+        tk.Label(peers_frame, text=text, bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 12), wraplength=420, justify="left").pack(anchor="w", pady=14)
+    peers_message("Log in, then press Connect")
+
+    def copy_ip(ip, button):
+        root.clipboard_clear(); root.clipboard_append(ip)
+        button.config(text="Copied ✓")
+        root.after(1500, lambda: button.config(text="⧉ Copy"))
+
+    def refresh_peers():
+        s = state["s"]
+        if not s: return []
+        peers = api(s["server"], "/api/peers", token=s["token"])["peers"]
+        def show():
+            for w in peers_frame.winfo_children():
+                w.destroy()
+            online_pill.config(text=f"{sum(1 for p in peers if p['online']) + 1} Online")
+            rows = [{"name": s["name"], "ip": s["ip"], "online": True, "you": True}] + peers
+            for p in rows:
+                r = tk.Frame(peers_frame, bg=CARD); r.pack(fill="x", pady=10)
+                tk.Label(r, text="●", font=("Segoe UI", 14), bg=CARD,
+                         fg=GREEN if p["online"] else MUTED).pack(side="left", padx=(0,14))
+                col = tk.Frame(r, bg=CARD); col.pack(side="left", fill="x", expand=True)
+                tk.Label(col, text=p["name"], font=("Segoe UI", 15, "bold"),
+                         bg=CARD, fg=TEXT).pack(anchor="w")
+                sub = ("You · " if p.get("you") else "· ") + p["ip"] + ("" if p["online"] else " · Offline")
+                tk.Label(col, text=sub, font=("Segoe UI", 11), bg=CARD, fg=MUTED).pack(anchor="w")
+                cb = btn(r, "⧉ Copy", lambda ip=p["ip"]: None)
+                cb.config(command=lambda ip=p["ip"], b=cb: copy_ip(ip, b))
+                cb.pack(side="right", ipady=6, ipadx=14)
+                tk.Frame(peers_frame, bg=BORDER, height=1).pack(fill="x")
+            if not peers:
+                tk.Label(peers_frame, text="No other devices yet — install OrcaNet on your other PC",
+                         bg=CARD, fg=MUTED, font=("Segoe UI", 11),
+                         wraplength=420, justify="left").pack(anchor="w", pady=12)
+        root.after(0, show); return peers
+
+    def device_info():
+        info = {"os": f"{platform.system()} {platform.release()}".strip(),
+                "app_version": APP_VERSION}
+        try:
+            drive = os.environ.get("SystemDrive", "C:") + "\\"
+            usage = shutil.disk_usage(drive)
+            info["storage_free_gb"] = round(usage.free / 1e9, 1)
+            info["storage_total_gb"] = round(usage.total / 1e9, 1)
+        except Exception:
+            pass
+        return info
+
+    def heartbeat_loop():
+        while True:
+            try:
+                s = state["s"]
+                ep = f"{api(s['server'], '/api/whoami')['ip']}:{LISTEN_PORT}"
+                api(s["server"], "/api/heartbeat",
+                    {"endpoint": ep, "info": device_info()}, token=s["token"])
+            except Exception:
+                pass
+            if state["stop"].wait(30):
+                return
+
+    def _conn_done(text):
+        conn_busy["on"] = False
+        connect_btn.config(state="normal", text=text)
+        disconnect_btn.config(state="normal")
+        refresh_btn.config(state="normal")
+
+    def start_connect_or_disconnect():
+        if conn_busy["on"]:
+            return  # spam click band
+        if connect_btn.cget("text") == "Disconnect":
+            start_disconnect(); return
+        conn_busy["on"] = True
+        connect_btn.config(state="disabled", text="Please wait...")
+        disconnect_btn.config(state="disabled")
+        refresh_btn.config(state="disabled")
+        say("Connecting to server...")
+        root.update_idletasks()  # loading pehle paint ho, request baad me
+        threading.Thread(target=connect, daemon=True).start()
+
+    def start_disconnect():
+        if conn_busy["on"]:
+            return  # spam click band
+        conn_busy["on"] = True
+        connect_btn.config(state="disabled", text="Please wait...")
+        disconnect_btn.config(state="disabled")
+        refresh_btn.config(state="disabled")
+        say("Disconnecting...")
+        root.update_idletasks()
+        threading.Thread(target=disconnect, daemon=True).start()
+
+    def connect():
+        wg = find_wireguard()
+        if not wg:
+            root.after(0, lambda: (_conn_done("Connect"),
+                                   say("❌ WireGuard not found — please download the app again.", RED))); return
+        try:
+            s = register(server_e.get().strip(), name_e.get().strip(), net_e.get().strip() or None, account["token"])
+            state["s"] = s
+            peers = refresh_peers()
+            with open(CONF_PATH, "w") as f:
+                f.write(wg_config(s, peers))
+            root.after(0, lambda: say("Starting tunnel — click Yes on the Windows admin prompt"))
+            run_admin(tunnel_command(wg, "connect"))
+            def connected():
+                pill.config(text="● Connected", bg=PILL_BG, fg="#bbf7d0")
+                ip_label.config(text=f"· IP: {s['ip']}")
+                conn_note.config(text="Connected • Secure mesh active")
+                _conn_done("Disconnect")
+                say(f"✅ Connected as {s['name']} · {s['ip']}", GREEN)
+                draw_storage()
+            root.after(0, connected)
+            state["stop"].clear()
+            threading.Thread(target=heartbeat_loop, daemon=True).start()
+        except Exception as e:
+            root.after(0, lambda e=e: (_conn_done("Connect"),
+                                       say(f"❌ Could not connect: {e}", RED)))
+
+    def disconnect():
+        try:
+            wg = find_wireguard(); state["stop"].set()
+            if wg: run_admin(tunnel_command(wg, "disconnect"))
+            def done():
+                pill.config(text="● Disconnected", bg=CARD2, fg=MUTED)
+                ip_label.config(text="")
+                conn_note.config(text="")
+                online_pill.config(text="0 Online")
+                peers_message("Log in, then press Connect")
+                _conn_done("Connect"); say("Disconnected")
+            root.after(0, done)
+        except Exception as e:
+            root.after(0, lambda e=e: (_conn_done("Disconnect"),
+                                       say(f"❌ Could not disconnect: {e}", RED)))
+
+    def _log(msg):
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            with open(os.path.join(APP_DIR, "orcanet.log"), "a") as f: f.write(msg + "\n")
+        except Exception: pass
+    try: _log(f"bundled wireguard: {bundled_wireguard()}")
+    except Exception as e: _log(f"bundled wireguard FAIL: {e!r}")
+    def _autohost():
+        try:
+            start_host_server(int(os.environ.get("ORCANET_HOST_PORT", "8080")))
+            _log("own network server started (background)")
+        except Exception as e:
+            _log(f"own network server already running / skip: {e!r}")
+    threading.Thread(target=_autohost, daemon=True).start()
+    def autostart():
+        try:
+            import winreg
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                 r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
+            winreg.SetValueEx(key, "OrcaNet", 0, winreg.REG_SZ, f'"{sys.executable}"')
+            say("✅ OrcaNet will start with Windows in the background", GREEN)
+        except Exception as e:
+            say(f"Could not enable auto-start: {e}", RED)
+    btn(left, "Start with Windows (background)", autostart, size=10).pack(fill="x", pady=(0,10), ipady=6)
+    # Ad banner neeche, pic jaisa full-width strip
+    ad = tk.Label(root, text="📣  OrcaNet — free forever", bg=CARD, fg=MUTED,
+                  font=("Segoe UI", 11), cursor="hand2", pady=12,
+                  highlightbackground=BORDER, highlightthickness=1)
+    ad.pack(fill="x", side="bottom", padx=28, pady=(10,18))
+    def load_ad():
+        try:
+            a = api(server_e.get().strip(), "/api/ad")
+            root.after(0, lambda: ad.config(text="📣  Ad · " + a.get("text", "")))
+            if a.get("url"): ad.bind("<Button-1>", lambda e: webbrowser.open(a["url"]))
+        except Exception: pass
+        root.after(60000, lambda: threading.Thread(target=load_ad, daemon=True).start())
+    threading.Thread(target=load_ad, daemon=True).start()
+    # --- Background tray (close = tray, exit = tray menu) ---
+    def _tray():
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+            img = Image.new("RGB", (64, 64), "black")
+            d = ImageDraw.Draw(img)
+            d.ellipse([8, 20, 56, 48], fill="white")
+            d.polygon([(50, 34), (62, 22), (62, 46)], fill="white")
+            d.ellipse([18, 30, 24, 36], fill="black")
+            def _open(icon, item):
+                root.after(0, root.deiconify)
+            def _exit(icon, item):
+                icon.stop()
+                root.after(0, root.destroy)
+            icon = pystray.Icon("OrcaNet", img, "OrcaNet - running in background",
+                                menu=pystray.Menu(pystray.MenuItem("Open OrcaNet", _open, default=True),
+                                                  pystray.MenuItem("Exit", _exit)))
+            icon.run()
+        except Exception as e:
+            _log(f"tray unavailable: {e!r}")
+    threading.Thread(target=_tray, daemon=True).start()
+    root.protocol("WM_DELETE_WINDOW", root.withdraw)  # X = background, not exit
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()
