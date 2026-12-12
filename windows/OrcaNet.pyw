@@ -9,11 +9,83 @@ STATE_PATH = os.path.join(APP_DIR, "state.json")
 CONF_PATH = os.path.join(APP_DIR, "OrcaNet.conf")
 LISTEN_PORT = 51820
 DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 WG_CANDIDATES = [
     r"C:\Program Files\WireGuard\wireguard.exe",
     r"C:\Program Files (x86)\WireGuard\wireguard.exe",
 ]
+
+# --- Single instance: aik waqt me sirf aik OrcaNet (Boss order) ---
+_MUTEX_HANDLE = None
+def acquire_single_instance():
+    """Windows named mutex. True = ye pehla instance hai, chalo.
+    False = OrcaNet pehle se chal raha hai (window samne lao, ye band)."""
+    global _MUTEX_HANDLE
+    if os.name != "nt":
+        return True
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    # Local\ = sirf is user session me aik instance, dusre user ko block nahi
+    _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, "Local\\OrcaNetSingleInstance")
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, "OrcaNet")
+        if hwnd:
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE (tray se wapis)
+            user32.SetForegroundWindow(hwnd)
+        return False
+    return True
+
+def _restrict_acl(path):
+    """File/folder sirf current user parhe — token/private key mehfooz."""
+    if os.name != "nt":
+        try: os.chmod(path, 0o700 if os.path.isdir(path) else 0o600)
+        except Exception: pass
+        return
+    user = os.environ.get("USERNAME")
+    if not user:
+        return
+    try:
+        subprocess.run(["icacls", path, "/inheritance:r",
+                        "/grant:r", f"{user}:(OI)(CI)F" if os.path.isdir(path) else f"{user}:F"],
+                       capture_output=True, timeout=15,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        pass
+
+def ensure_app_dir():
+    """Aik hi install/data jagah: APPDATA/OrcaNet, sirf current user."""
+    os.makedirs(APP_DIR, exist_ok=True)
+    _restrict_acl(APP_DIR)
+    return APP_DIR
+
+def load_state():
+    """Device identity reuse: same key = same device, nayi entry nahi."""
+    ensure_app_dir()
+    if os.path.exists(STATE_PATH):
+        try:
+            state = json.load(open(STATE_PATH))
+            if len(state.get("private_key", "")) == 44 and len(state.get("public_key", "")) == 44:
+                state.pop("password", None); state.pop("pw", None)  # password kabhi save nahi
+                return state
+        except Exception:
+            pass
+        # Corrupt state: purani file mehfooz rakho, nayi identity banao
+        try: os.replace(STATE_PATH, STATE_PATH + ".corrupt")
+        except Exception: pass
+    priv, pub = keypair()
+    state = {"private_key": priv, "public_key": pub}
+    save_state(state)
+    return state
+
+def save_state(state):
+    ensure_app_dir()
+    clean = {k: v for k, v in state.items() if k not in ("password", "pw")}
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(clean, f, indent=2)
+    os.replace(tmp, STATE_PATH)  # atomic: aadhi file kabhi nahi
+    _restrict_acl(STATE_PATH)
 
 # --- X25519 WireGuard keys (pure python) ---
 _P = 2**255 - 19
@@ -41,6 +113,11 @@ def keypair():
 
 # --- server API ---
 def api(server, path, data=None, token=None):
+    server = (server or "").strip()
+    if not (server.startswith("https://")
+            or server.startswith("http://127.0.0.1")
+            or server.startswith("http://localhost")):
+        raise RuntimeError("Server must use HTTPS for security.")
     req = urllib.request.Request(
         server.rstrip("/") + path,
         data=json.dumps(data).encode() if data is not None else None,
@@ -64,12 +141,7 @@ def api(server, path, data=None, token=None):
         raise RuntimeError("Could not reach the server. Check your internet, wait 30 seconds, then try again.")
 
 def register(server, name, network_code=None, account_token=None):
-    os.makedirs(APP_DIR, exist_ok=True)
-    if os.path.exists(STATE_PATH):
-        state = json.load(open(STATE_PATH))
-    else:
-        priv, pub = keypair()
-        state = {"private_key": priv, "public_key": pub}
+    state = load_state()  # same key har dafa = server par aik hi device
     state["server"] = server
     try:
         endpoint = f"{api(server, '/api/whoami')['ip']}:{LISTEN_PORT}"
@@ -80,8 +152,7 @@ def register(server, name, network_code=None, account_token=None):
     state.update({"id": res["id"], "ip": res["ip"], "name": res["name"]})
     if res.get("token"):
         state["token"] = res["token"]
-    with open(STATE_PATH, "w") as f:
-        json.dump(state, f, indent=2)
+    save_state(state)
     return state
 
 def wg_config(state, peers):
@@ -125,7 +196,7 @@ def bundled_wireguard():
     src = resource_path(os.path.join("vendor", "wireguard.exe"))
     if not os.path.exists(src):
         return None
-    dest_dir = os.path.join(APP_DIR, "bin")
+    dest_dir = os.path.join(ensure_app_dir(), "bin")
     os.makedirs(dest_dir, exist_ok=True)
     dest = os.path.join(dest_dir, "wireguard.exe")
     if not os.path.exists(dest) or os.path.getsize(dest) != os.path.getsize(src):
@@ -145,7 +216,7 @@ def start_host_server(port=8080):
         pass
     spec = importlib.util.spec_from_file_location("ws_server", resource_path("server.py"))
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-    os.makedirs(APP_DIR, exist_ok=True)
+    ensure_app_dir()
     httpd, relay, store = mod.make_server(port=port, db_path=os.path.join(APP_DIR, "orcanet.json"))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     threading.Thread(target=store.backup_loop, args=(60,), daemon=True).start()
@@ -154,6 +225,9 @@ def start_host_server(port=8080):
 # --- GUI ---
 BG="#0a0d12"; CARD="#11151d"; CARD2="#1a2130"; BORDER="#232d3d"; TEXT="#ffffff"; MUTED="#9aa7b8"; ACCENT="#2dd4bf"; ACCENT_D="#14b8a6"; RED="#f87171"; GREEN="#34d399"; PILL_BG="#14532d"
 def main():
+    if not acquire_single_instance():
+        return  # OrcaNet pehle se chal raha hai — duplicate tray/server nahi
+    ensure_app_dir()
     import tkinter as tk
     root = tk.Tk(); root.title("OrcaNet"); root.geometry("980x700"); root.minsize(900,640)
     root.configure(bg=BG)
@@ -409,6 +483,7 @@ def main():
             peers = refresh_peers()
             with open(CONF_PATH, "w") as f:
                 f.write(wg_config(s, peers))
+            _restrict_acl(CONF_PATH)  # private key sirf current user
             root.after(0, lambda: say("Starting tunnel — click Yes on the Windows admin prompt"))
             run_admin(tunnel_command(wg, "connect"))
             def connected():
@@ -443,7 +518,7 @@ def main():
 
     def _log(msg):
         try:
-            os.makedirs(APP_DIR, exist_ok=True)
+            ensure_app_dir()
             with open(os.path.join(APP_DIR, "orcanet.log"), "a") as f: f.write(msg + "\n")
         except Exception: pass
     try: _log(f"bundled wireguard: {bundled_wireguard()}")
@@ -489,7 +564,7 @@ def main():
             d.polygon([(50, 34), (62, 22), (62, 46)], fill="white")
             d.ellipse([18, 30, 24, 36], fill="black")
             def _open(icon, item):
-                root.after(0, root.deiconify)
+                root.after(0, lambda: (root.deiconify(), root.lift(), root.focus_force()))
             def _exit(icon, item):
                 icon.stop()
                 root.after(0, root.destroy)
