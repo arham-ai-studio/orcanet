@@ -7,9 +7,10 @@ import base64, glob, urllib.error, hashlib, hmac, http.server, importlib.util, j
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "OrcaNet")
 STATE_PATH = os.path.join(APP_DIR, "state.json")
 CONF_PATH = os.path.join(APP_DIR, "OrcaNet.conf")
+LOG_PATH = os.path.join(APP_DIR, "orcanet.log")
 LISTEN_PORT = 51820
 DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
-APP_VERSION = "1.3"
+APP_VERSION = "1.5"
 WG_CANDIDATES = [
     r"C:\Program Files\WireGuard\wireguard.exe",
     r"C:\Program Files (x86)\WireGuard\wireguard.exe",
@@ -58,6 +59,16 @@ def ensure_app_dir():
     os.makedirs(APP_DIR, exist_ok=True)
     _restrict_acl(APP_DIR)
     return APP_DIR
+
+def write_log_file(msg):
+    """Activity log file me save — password kabhi log nahi hota."""
+    try:
+        ensure_app_dir()
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"[{stamp}] {msg}\n")
+    except Exception:
+        pass
 
 def load_state():
     """Device identity reuse: same key = same device, nayi entry nahi."""
@@ -229,7 +240,7 @@ def main():
         return  # OrcaNet pehle se chal raha hai — duplicate tray/server nahi
     ensure_app_dir()
     import tkinter as tk
-    root = tk.Tk(); root.title("OrcaNet"); root.geometry("980x700"); root.minsize(900,640)
+    root = tk.Tk(); root.title("OrcaNet"); root.geometry("980x760"); root.minsize(900,700)
     root.configure(bg=BG)
     state = {"s": None, "stop": threading.Event()}
     account = {"token": None, "email": None}
@@ -254,15 +265,15 @@ def main():
         return b
 
     # Header: logo + title + Connected pill with IP (pic wali look)
-    head = tk.Frame(root, bg=BG); head.pack(fill="x", padx=28, pady=(20,4))
-    tk.Label(head, text="🐋", font=("Segoe UI", 30), bg=BG, fg=ACCENT).pack(side="left", padx=(0,10))
-    tk.Label(head, text="OrcaNet", font=("Segoe UI", 32, "bold"), bg=BG, fg=TEXT).pack(side="left")
+    head = tk.Frame(root, bg=BG); head.pack(fill="x", padx=28, pady=(12,2))
+    tk.Label(head, text="🐋", font=("Segoe UI", 24), bg=BG, fg=ACCENT).pack(side="left", padx=(0,10))
+    tk.Label(head, text="OrcaNet", font=("Segoe UI", 26, "bold"), bg=BG, fg=TEXT).pack(side="left")
     pill = tk.Label(head, text="● Disconnected", font=("Segoe UI", 11, "bold"),
                     bg=CARD2, fg=MUTED, padx=16, pady=7)
     pill.pack(side="left", padx=18, pady=8)
     ip_label = tk.Label(head, text="", font=("Segoe UI", 12), bg=BG, fg=MUTED)
     ip_label.pack(side="left", pady=8)
-    tk.Frame(root, bg=BORDER, height=1).pack(fill="x", padx=28, pady=(10,16))
+    tk.Frame(root, bg=BORDER, height=1).pack(fill="x", padx=28, pady=(6,10))
 
     # Two columns: left Account + This Device, right Devices
     body = tk.Frame(root, bg=BG); body.pack(fill="both", expand=True, padx=28)
@@ -270,9 +281,35 @@ def main():
     left.pack_propagate(False)
     right = tk.Frame(body, bg=BG); right.pack(side="left", fill="both", expand=True)
 
+    # Activity log card: kya hua, kis ne kia — time ke sath (Boss order)
+    log_card = tk.Frame(right, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+    log_card.pack(side="bottom", fill="x", pady=(14,0))
+    tk.Label(log_card, text="☰  Activity log", font=("Segoe UI", 13, "bold"),
+             bg=CARD, fg=TEXT).pack(anchor="w", padx=20, pady=(12,6))
+    activity = tk.Text(log_card, height=7, bg=CARD2, fg=MUTED, font=("Consolas", 10),
+                       relief="flat", wrap="word", state="disabled",
+                       highlightbackground=BORDER, highlightthickness=1)
+    activity.pack(fill="x", padx=20, pady=(0,14))
+    activity.tag_config("red", foreground=RED)
+    activity.tag_config("green", foreground=GREEN)
+    activity.tag_config("muted", foreground=MUTED)
+    known_online = set()
+    def add_log(msg, color=MUTED):
+        """Screen log + file log. Password kabhi yahan nahi ata."""
+        stamp = time.strftime("%H:%M:%S")
+        tag = "red" if color == RED else "green" if color == GREEN else "muted"
+        try:
+            activity.config(state="normal")
+            activity.insert("end", f"[{stamp}] {msg}\n", tag)
+            activity.see("end")
+            activity.config(state="disabled")
+        except Exception:
+            pass
+        write_log_file(msg)
+
     # Account card
     ac = card(left)
-    label(ac, "◉  Account", 16, TEXT, True, (18,8))
+    label(ac, "◉  Account", 15, TEXT, True, (12,4))
     auth_form = tk.Frame(ac, bg=CARD); auth_form.pack(fill="x")
     label(auth_form, "Email", pady=(4,4)); email_e = entry(auth_form)
     label(auth_form, "Password", pady=(0,4)); pass_e = entry(auth_form, show="*")
@@ -293,7 +330,9 @@ def main():
     log = tk.Label(ac, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 11, "bold"),
                    wraplength=350, justify="left")
     log.pack(anchor="w", padx=20, pady=(0,16))
-    def say(msg, color=MUTED): log.config(text=msg, fg=color)
+    def say(msg, color=MUTED):
+        log.config(text=msg, fg=color)
+        add_log(msg, color)
     auth_busy = {"on": False}
     def do_auth(path):
         if auth_busy["on"]:
@@ -334,41 +373,38 @@ def main():
     signup_btn = btn(row, "Sign up", lambda: do_auth("/api/signup"))
     signup_btn.pack(side="left", expand=True, fill="x", ipady=9, padx=(6,0))
 
-    # This Device card: PC name + storage bar + big Connect
+    # This Device card: PC name + big Connect (storage UI Boss order par hata dia)
     dc = card(left)
-    label(dc, "▭  This Device", 13, MUTED, False, (18,0))
+    label(dc, "▭  This Device", 12, MUTED, False, (12,0))
     pc_name = socket.gethostname()
-    label(dc, pc_name, 17, TEXT, True, (2,10))
-    storage_label = label(dc, "Storage — checking...", 11, MUTED, False, (0,6))
-    bar = tk.Canvas(dc, height=6, bg=CARD2, highlightthickness=0)
-    bar.pack(fill="x", padx=20, pady=(0,6))
-    def draw_storage():
-        try:
-            usage = shutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\")
-            free, total = usage.free / 1e9, usage.total / 1e9
-            storage_label.config(text=f"⬡  Storage — Free {free:.0f} GB of {total:.0f} GB")
-            bar.delete("all"); bar.update_idletasks()
-            w = bar.winfo_width() or 360
-            bar.create_rectangle(0, 0, w, 6, fill=CARD2, outline="")
-            bar.create_rectangle(0, 0, w * (usage.used / usage.total), 6, fill=ACCENT, outline="")
-        except Exception:
-            storage_label.config(text="Storage — unavailable")
-    root.after(300, draw_storage)
-    # Advanced fields chhote, pic ki saaf look ke liye neeche
-    label(dc, "Device name (PC name)", 9, MUTED, False, (8,2)); name_e = entry(dc); name_e.insert(0, pc_name)
-    label(dc, "Server", 9, MUTED, False, (0,2)); server_e = entry(dc); server_e.insert(0, DEFAULT_SERVER)
-    label(dc, "Network code (leave empty)", 9, MUTED, False, (0,2)); net_e = entry(dc)
-
+    label(dc, pc_name, 16, TEXT, True, (2,6))
+    # Connect button PC name ke FORAN neeche — hamesha visible, kabhi kata nahi
     conn_busy = {"on": False}
     connect_btn = btn(dc, "Connect", lambda: start_connect_or_disconnect(), primary=True, size=15)
-    connect_btn.pack(fill="x", padx=20, pady=(6,8), ipady=13)
+    connect_btn.pack(fill="x", padx=20, pady=(8,6), ipady=12)
     conn_note = tk.Label(dc, text="", bg=CARD, fg=GREEN, font=("Segoe UI", 10))
-    conn_note.pack(pady=(0,14))
-    row2 = tk.Frame(dc, bg=CARD); row2.pack(fill="x", padx=20, pady=(0,16))
+    conn_note.pack(pady=(0,6))
+    row2 = tk.Frame(dc, bg=CARD); row2.pack(fill="x", padx=20, pady=(0,8))
     disconnect_btn = btn(row2, "Disconnect", lambda: start_disconnect())
-    disconnect_btn.pack(side="left", expand=True, fill="x", ipady=7, padx=(0,6))
+    disconnect_btn.pack(side="left", expand=True, fill="x", ipady=6, padx=(0,6))
     refresh_btn = btn(row2, "Refresh peers", lambda: threading.Thread(target=lambda: refresh_peers(), daemon=True).start())
-    refresh_btn.pack(side="left", expand=True, fill="x", ipady=7, padx=(6,0))
+    refresh_btn.pack(side="left", expand=True, fill="x", ipady=6, padx=(6,0))
+    # Advanced fields default chhupe hue (layout compact, Connect kabhi neeche nahi dhakelta)
+    adv = tk.Frame(dc, bg=CARD)
+    label(adv, "Device name (PC name)", 9, MUTED, False, (4,2)); name_e = entry(adv); name_e.insert(0, pc_name)
+    label(adv, "Server", 9, MUTED, False, (0,2)); server_e = entry(adv); server_e.insert(0, DEFAULT_SERVER)
+    label(adv, "Network code (leave empty)", 9, MUTED, False, (0,2)); net_e = entry(adv)
+    adv_open = {"on": False}
+    def toggle_adv():
+        adv_open["on"] = not adv_open["on"]
+        if adv_open["on"]:
+            adv.pack(fill="x", pady=(0,8)); adv_btn.config(text="Advanced ▴")
+            root.geometry("980x880")  # fields khulen to window bara, button phir bhi visible
+        else:
+            adv.pack_forget(); adv_btn.config(text="Advanced ▾")
+            root.geometry("980x760")
+    adv_btn = btn(dc, "Advanced ▾", toggle_adv, size=10)
+    adv_btn.pack(fill="x", padx=20, pady=(0,12), ipady=5)
 
     # Devices card (right): naam / IP / Copy / Online dot
     pc = card(right)
@@ -387,6 +423,7 @@ def main():
 
     def copy_ip(ip, button):
         root.clipboard_clear(); root.clipboard_append(ip)
+        add_log(f"Copied IP: {ip}")
         button.config(text="Copied ✓")
         root.after(1500, lambda: button.config(text="⧉ Copy"))
 
@@ -398,6 +435,13 @@ def main():
             for w in peers_frame.winfo_children():
                 w.destroy()
             online_pill.config(text=f"{sum(1 for p in peers if p['online']) + 1} Online")
+            for p in peers:
+                if p["online"] and p["name"] not in known_online:
+                    known_online.add(p["name"])
+                    add_log(f"Device online: {p['name']} ({p['ip']})", GREEN)
+                elif not p["online"] and p["name"] in known_online:
+                    known_online.discard(p["name"])
+                    add_log(f"Device offline: {p['name']} ({p['ip']})")
             rows = [{"name": s["name"], "ip": s["ip"], "online": True, "you": True}] + peers
             for p in rows:
                 r = tk.Frame(peers_frame, bg=CARD); r.pack(fill="x", pady=10)
@@ -492,7 +536,6 @@ def main():
                 conn_note.config(text="Connected • Secure mesh active")
                 _conn_done("Disconnect")
                 say(f"✅ Connected as {s['name']} · {s['ip']}", GREEN)
-                draw_storage()
             root.after(0, connected)
             state["stop"].clear()
             threading.Thread(target=heartbeat_loop, daemon=True).start()
@@ -517,10 +560,7 @@ def main():
                                        say(f"❌ Could not disconnect: {e}", RED)))
 
     def _log(msg):
-        try:
-            ensure_app_dir()
-            with open(os.path.join(APP_DIR, "orcanet.log"), "a") as f: f.write(msg + "\n")
-        except Exception: pass
+        write_log_file(msg)
     try: _log(f"bundled wireguard: {bundled_wireguard()}")
     except Exception as e: _log(f"bundled wireguard FAIL: {e!r}")
     def _autohost():
@@ -540,6 +580,7 @@ def main():
         except Exception as e:
             say(f"Could not enable auto-start: {e}", RED)
     btn(left, "Start with Windows (background)", autostart, size=10).pack(fill="x", pady=(0,10), ipady=6)
+    add_log("OrcaNet started")
     # Ad banner neeche, pic jaisa full-width strip
     ad = tk.Label(root, text="📣  OrcaNet — free forever", bg=CARD, fg=MUTED,
                   font=("Segoe UI", 11), cursor="hand2", pady=12,
