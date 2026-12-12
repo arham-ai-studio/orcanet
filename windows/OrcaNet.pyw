@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
-"""OrcaNet for Windows - one-click mesh VPN client.
+"""Orca Net for Windows - one-click mesh VPN client.
 Free / $0 build: Python stdlib GUI + official WireGuard for Windows
 (free) tunnel service. No paid anything."""
 import base64, glob, urllib.error, hashlib, hmac, http.server, importlib.util, json, os, platform, secrets, shutil, socket, subprocess, sys, threading, time, urllib.request, webbrowser
 
 APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "OrcaNet")
 STATE_PATH = os.path.join(APP_DIR, "state.json")
-CONF_PATH = os.path.join(APP_DIR, "OrcaNet.conf")
+CONF_PATH = os.path.join(APP_DIR, "Orca Net.conf")
 LOG_PATH = os.path.join(APP_DIR, "orcanet.log")
 LISTEN_PORT = 51820
 DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
-APP_VERSION = "1.7"
+APP_NAME = "Orca Net"
+TUNNEL_NAME = "Orca Net"
+LEGACY_TUNNEL_NAME = "OrcaNet"
+APP_VERSION = "1.8"
 DOWNLOAD_PAGE = "https://arham-ai-studio.github.io/orcanet/"
 WG_CANDIDATES = [
     r"C:\Program Files\WireGuard\wireguard.exe",
     r"C:\Program Files (x86)\WireGuard\wireguard.exe",
 ]
 
-# --- Single instance: aik waqt me sirf aik OrcaNet (Boss order) ---
+# --- Single instance: aik waqt me sirf aik Orca Net (Boss order) ---
 _MUTEX_HANDLE = None
 def acquire_single_instance():
     """Windows named mutex. True = ye pehla instance hai, chalo.
-    False = OrcaNet pehle se chal raha hai (window samne lao, ye band)."""
+    False = Orca Net pehle se chal raha hai (window samne lao, ye band)."""
     global _MUTEX_HANDLE
     if os.name != "nt":
         return True
@@ -31,7 +34,7 @@ def acquire_single_instance():
     _MUTEX_HANDLE = kernel32.CreateMutexW(None, False, "Local\\OrcaNetSingleInstance")
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         user32 = ctypes.windll.user32
-        hwnd = user32.FindWindowW(None, "OrcaNet")
+        hwnd = user32.FindWindowW(None, APP_NAME) or user32.FindWindowW(None, "OrcaNet")
         if hwnd:
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE (tray se wapis)
             user32.SetForegroundWindow(hwnd)
@@ -174,6 +177,37 @@ def check_update(server):
         url = DOWNLOAD_PAGE  # sirf HTTPS download page khulega
     return latest, url, is_newer(latest)
 
+def can_connect(account_token):
+    """Login ke baghair Connect kabhi nahi (Boss order v1.8)."""
+    return bool(account_token)
+
+def parse_tunnel_state(sc_output):
+    """sc.exe query output se tunnel state; na mile to None."""
+    text = str(sc_output or "").upper()
+    if "RUNNING" in text:
+        return "running"
+    if "STOPPED" in text:
+        return "stopped"
+    if "START_PENDING" in text or "STOP_PENDING" in text:
+        return "pending"
+    return None
+
+def tunnel_service_state(name=TUNNEL_NAME):
+    """WireGuard tunnel service pehle se hai/chal rahi hai ya nahi.
+    Pehle se running ho to install dobara NAHI chalana — warna
+    'Tunnel already installed and running' popup ata hai."""
+    if os.name != "nt":
+        return None
+    try:
+        r = subprocess.run(["sc.exe", "query", f"WireGuardTunnel${name}"],
+                           capture_output=True, text=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if r.returncode != 0:
+            return None
+        return parse_tunnel_state(r.stdout)
+    except Exception:
+        return None
+
 def register(server, name, network_code=None, account_token=None):
     state = load_state()  # same key har dafa = server par aik hi device
     state["server"] = server
@@ -209,10 +243,10 @@ def find_wireguard(candidates=None):
             return c
     return None
 
-def tunnel_command(wg_exe, action, conf_path=CONF_PATH):
+def tunnel_command(wg_exe, action, conf_path=CONF_PATH, name=TUNNEL_NAME):
     if action == "connect":
         return [wg_exe, "/installtunnelservice", conf_path]
-    return [wg_exe, "/uninstalltunnelservice", "OrcaNet"]
+    return [wg_exe, "/uninstalltunnelservice", name]
 
 def run_admin(cmd):
     """Run elevated (UAC prompt) - tunnel service needs admin."""
@@ -334,14 +368,14 @@ def execute_command(cmd):
 BG="#0a0d12"; CARD="#11151d"; CARD2="#1a2130"; BORDER="#232d3d"; TEXT="#ffffff"; MUTED="#9aa7b8"; ACCENT="#2dd4bf"; ACCENT_D="#14b8a6"; RED="#f87171"; GREEN="#34d399"; PILL_BG="#14532d"
 def main():
     if not acquire_single_instance():
-        return  # OrcaNet pehle se chal raha hai — duplicate tray/server nahi
+        return  # Orca Net pehle se chal raha hai — duplicate tray/server nahi
     ensure_app_dir()
     import tkinter as tk
-    root = tk.Tk(); root.title("OrcaNet"); root.geometry("980x760"); root.minsize(900,700)
+    root = tk.Tk(); root.title(APP_NAME); root.geometry("980x760"); root.minsize(900,700)
     try: root.iconbitmap(resource_path("orcanet.ico"))  # taskbar/titlebar logo
     except Exception: pass
     root.configure(bg=BG)
-    state = {"s": None, "stop": threading.Event()}
+    state = {"s": None, "stop": threading.Event(), "connected": False}
     account = {"token": None, "email": None}
 
     def card(parent, pady=(0,14)):
@@ -366,7 +400,7 @@ def main():
     # Header: logo + title + Connected pill with IP (pic wali look)
     head = tk.Frame(root, bg=BG); head.pack(fill="x", padx=28, pady=(12,2))
     tk.Label(head, text="🐋", font=("Segoe UI", 24), bg=BG, fg=ACCENT).pack(side="left", padx=(0,10))
-    tk.Label(head, text="OrcaNet", font=("Segoe UI", 26, "bold"), bg=BG, fg=TEXT).pack(side="left")
+    tk.Label(head, text=APP_NAME, font=("Segoe UI", 26, "bold"), bg=BG, fg=TEXT).pack(side="left")
     pill = tk.Label(head, text="● Disconnected", font=("Segoe UI", 11, "bold"),
                     bg=CARD2, fg=MUTED, padx=16, pady=7)
     pill.pack(side="left", padx=18, pady=8)
@@ -418,11 +452,19 @@ def main():
                             font=("Segoe UI", 14, "bold"), wraplength=340, justify="left")
     logged_label.pack(anchor="w", padx=20, pady=(0,10))
     def do_logout():
+        was_connected = state.get("connected")
         account["token"] = account["email"] = None
         pass_e.delete(0, "end")
         logged_in.pack_forget()
         auth_form.pack(fill="x")
-        say("Logged out. Log in to connect your devices.")
+        # Login ke baghair Connect band (Boss order)
+        connect_btn.config(state="disabled", text="Login first")
+        disconnect_btn.config(state="disabled")
+        refresh_btn.config(state="disabled")
+        conn_note.config(text="Login first", fg=MUTED)
+        say("Logged out. Login first.")
+        if was_connected:
+            start_disconnect()
     logout_btn = btn(logged_in, "Logout", do_logout)
     logout_btn.pack(anchor="e", padx=20, pady=(0,16), ipady=7, ipadx=22)
     # Status ACCOUNT card ke andar (galat password yahin red dikhega)
@@ -455,6 +497,10 @@ def main():
                 auth_form.pack_forget()  # email/password fields hat gaye
                 logged_label.config(text=account["email"] or "")
                 logged_in.pack(fill="x")
+                if not state.get("connected"):
+                    connect_btn.config(state="normal", text="Connect")
+                    conn_note.config(text="")
+                refresh_btn.config(state="normal" if state.get("connected") else "disabled")
             say(msg, color)
         def work():
             try:
@@ -479,15 +525,18 @@ def main():
     label(dc, pc_name, 16, TEXT, True, (2,6))
     # Connect button PC name ke FORAN neeche — hamesha visible, kabhi kata nahi
     conn_busy = {"on": False}
-    connect_btn = btn(dc, "Connect", lambda: start_connect_or_disconnect(), primary=True, size=15)
+    connect_btn = btn(dc, "Login first", lambda: start_connect_or_disconnect(), primary=True, size=15)
+    connect_btn.config(state="disabled")  # login se pehle Connect NAHI
     connect_btn.pack(fill="x", padx=20, pady=(8,6), ipady=12)
-    conn_note = tk.Label(dc, text="", bg=CARD, fg=GREEN, font=("Segoe UI", 10))
+    conn_note = tk.Label(dc, text="Login first", bg=CARD, fg=MUTED, font=("Segoe UI", 10))
     conn_note.pack(pady=(0,6))
     row2 = tk.Frame(dc, bg=CARD); row2.pack(fill="x", padx=20, pady=(0,8))
     disconnect_btn = btn(row2, "Disconnect", lambda: start_disconnect())
     disconnect_btn.pack(side="left", expand=True, fill="x", ipady=6, padx=(0,6))
     refresh_btn = btn(row2, "Refresh peers", lambda: threading.Thread(target=lambda: refresh_peers(), daemon=True).start())
     refresh_btn.pack(side="left", expand=True, fill="x", ipady=6, padx=(6,0))
+    disconnect_btn.config(state="disabled")
+    refresh_btn.config(state="disabled")
     # Advanced fields default chhupe hue (layout compact, Connect kabhi neeche nahi dhakelta)
     adv = tk.Frame(dc, bg=CARD)
     label(adv, "Device name (PC name)", 9, MUTED, False, (4,2)); name_e = entry(adv); name_e.insert(0, pc_name)
@@ -556,7 +605,7 @@ def main():
                 cb.pack(side="right", ipady=6, ipadx=14)
                 tk.Frame(peers_frame, bg=BORDER, height=1).pack(fill="x")
             if not peers:
-                tk.Label(peers_frame, text="No other devices yet — install OrcaNet on your other PC",
+                tk.Label(peers_frame, text="No other devices yet — install Orca Net on your other PC",
                          bg=CARD, fg=MUTED, font=("Segoe UI", 11),
                          wraplength=420, justify="left").pack(anchor="w", pady=12)
         root.after(0, show); return peers
@@ -615,15 +664,25 @@ def main():
 
     def _conn_done(text):
         conn_busy["on"] = False
+        if text == "Connect" and not can_connect(account.get("token")):
+            connect_btn.config(state="disabled", text="Login first")
+            conn_note.config(text="Login first", fg=MUTED)
+            disconnect_btn.config(state="disabled")
+            refresh_btn.config(state="disabled")
+            return
         connect_btn.config(state="normal", text=text)
-        disconnect_btn.config(state="normal")
-        refresh_btn.config(state="normal")
+        disconnect_btn.config(state="normal" if state.get("connected") else "disabled")
+        refresh_btn.config(state="normal" if state.get("connected") else "disabled")
 
     def start_connect_or_disconnect():
         if conn_busy["on"]:
             return  # spam click band
         if connect_btn.cget("text") == "Disconnect":
             start_disconnect(); return
+        if not can_connect(account.get("token")):
+            connect_btn.config(state="disabled", text="Login first")
+            conn_note.config(text="Login first", fg=MUTED)
+            say("Login first.", RED); return
         conn_busy["on"] = True
         connect_btn.config(state="disabled", text="Please wait...")
         disconnect_btn.config(state="disabled")
@@ -644,6 +703,8 @@ def main():
         threading.Thread(target=disconnect, daemon=True).start()
 
     def connect():
+        if not can_connect(account.get("token")):
+            root.after(0, lambda: (_conn_done("Connect"), say("Login first.", RED))); return
         wg = find_wireguard()
         if not wg:
             root.after(0, lambda: (_conn_done("Connect"),
@@ -655,12 +716,22 @@ def main():
             with open(CONF_PATH, "w") as f:
                 f.write(wg_config(s, peers))
             _restrict_acl(CONF_PATH)  # private key sirf current user
-            root.after(0, lambda: say("Starting tunnel — click Yes on the Windows admin prompt"))
-            run_admin(tunnel_command(wg, "connect"))
+            # Purana "OrcaNet" tunnel ho to hatao — naam sirf "Orca Net",
+            # duplicate adapter (duplicate naam) na bane.
+            if tunnel_service_state(LEGACY_TUNNEL_NAME):
+                run_admin(tunnel_command(wg, "disconnect", name=LEGACY_TUNNEL_NAME))
+            if tunnel_service_state(TUNNEL_NAME) == "running":
+                # Pehle se chal raha hai = success. Install dobara chalane se
+                # "Tunnel already installed and running" popup ata tha.
+                root.after(0, lambda: add_log("Tunnel already running — connected", GREEN))
+            else:
+                root.after(0, lambda: say("Starting tunnel — click Yes on the Windows admin prompt"))
+                run_admin(tunnel_command(wg, "connect"))
             def connected():
+                state["connected"] = True
                 pill.config(text="● Connected", bg=PILL_BG, fg="#bbf7d0")
                 ip_label.config(text=f"· IP: {s['ip']}")
-                conn_note.config(text="Connected • Secure mesh active")
+                conn_note.config(text="Connected • Secure mesh active", fg=GREEN)
                 _conn_done("Disconnect")
                 say(f"✅ Connected as {s['name']} · {s['ip']}", GREEN)
             root.after(0, connected)
@@ -674,11 +745,16 @@ def main():
     def disconnect():
         try:
             wg = find_wireguard(); state["stop"].set()
-            if wg: run_admin(tunnel_command(wg, "disconnect"))
+            if wg:
+                for _name in (TUNNEL_NAME, LEGACY_TUNNEL_NAME):
+                    if tunnel_service_state(_name):
+                        run_admin(tunnel_command(wg, "disconnect", name=_name))
             def done():
+                state["connected"] = False
                 pill.config(text="● Disconnected", bg=CARD2, fg=MUTED)
                 ip_label.config(text="")
-                conn_note.config(text="")
+                conn_note.config(text="" if can_connect(account.get("token")) else "Login first",
+                                 fg=MUTED)
                 online_pill.config(text="0 Online")
                 peers_message("Log in, then press Connect")
                 _conn_done("Connect"); say("Disconnected")
@@ -703,15 +779,17 @@ def main():
             import winreg
             key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
                                  r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
-            winreg.SetValueEx(key, "OrcaNet", 0, winreg.REG_SZ, f'"{sys.executable}"')
-            say("✅ OrcaNet will start with Windows in the background", GREEN)
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{sys.executable}"')
+            try: winreg.DeleteValue(key, "OrcaNet")  # purana duplicate autostart hatao
+            except Exception: pass
+            say("✅ Orca Net will start with Windows in the background", GREEN)
         except Exception as e:
             say(f"Could not enable auto-start: {e}", RED)
     btn(left, "Start with Windows (background)", autostart, size=10).pack(fill="x", pady=(0,10), ipady=6)
     # --- Update option (Boss order): startup auto-check + manual check ---
     update_state = {"url": DOWNLOAD_PAGE, "busy": False}
     def open_update():
-        add_log("Opening OrcaNet download page for update")
+        add_log("Opening Orca Net download page for update")
         webbrowser.open(update_state["url"])
     update_btn = btn(left, "⬇ Update available", open_update, primary=True, size=11)
     # update_btn abhi pack nahi: sirf naya version mile to dikhega
@@ -735,13 +813,13 @@ def main():
                 update_btn.config(text=f"⬇ Update available: v{latest} — Download")
                 if not update_btn.winfo_ismapped():
                     update_btn.pack(fill="x", pady=(0,10), ipady=8, before=check_btn)
-                say(f"⬇ Update available: OrcaNet v{latest}. Press the update button to download.", GREEN)
+                say(f"⬇ Update available: Orca Net v{latest}. Press the update button to download.", GREEN)
             else:
                 update_btn.pack_forget()
                 if manual:
-                    say(f"✅ OrcaNet is up to date (v{APP_VERSION}).", GREEN)
+                    say(f"✅ Orca Net is up to date (v{APP_VERSION}).", GREEN)
                 else:
-                    add_log(f"OrcaNet is up to date (v{APP_VERSION})")
+                    add_log(f"Orca Net is up to date (v{APP_VERSION})")
         def work():
             try:
                 latest, url, available = check_update(server_e.get().strip())
@@ -752,10 +830,10 @@ def main():
     check_btn = btn(left, f"Check for updates (v{APP_VERSION})",
                     lambda: do_update_check(manual=True), size=10)
     check_btn.pack(fill="x", pady=(0,10), ipady=6)
-    add_log("OrcaNet started")
+    add_log("Orca Net started")
     do_update_check()  # startup par khud check, naya ho to button ajayega
     # Ad banner neeche, pic jaisa full-width strip
-    ad = tk.Label(root, text="📣  OrcaNet — free forever", bg=CARD, fg=MUTED,
+    ad = tk.Label(root, text="📣  Orca Net — free forever", bg=CARD, fg=MUTED,
                   font=("Segoe UI", 11), cursor="hand2", pady=12,
                   highlightbackground=BORDER, highlightthickness=1)
     ad.pack(fill="x", side="bottom", padx=28, pady=(10,18))
@@ -785,8 +863,8 @@ def main():
             def _exit(icon, item):
                 icon.stop()
                 root.after(0, root.destroy)
-            icon = pystray.Icon("OrcaNet", img, "OrcaNet - running in background",
-                                menu=pystray.Menu(pystray.MenuItem("Open OrcaNet", _open, default=True),
+            icon = pystray.Icon(APP_NAME, img, "Orca Net - running in background",
+                                menu=pystray.Menu(pystray.MenuItem("Open Orca Net", _open, default=True),
                                                   pystray.MenuItem("Exit", _exit)))
             icon.run()
         except Exception as e:

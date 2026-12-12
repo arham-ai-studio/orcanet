@@ -6,9 +6,9 @@
 ; dusri copy nahi banegi. AppId kabhi change na karo.
 
 #ifndef AppVersion
-  #define AppVersion "1.7"
+  #define AppVersion "1.8"
 #endif
-#define AppName "OrcaNet"
+#define AppName "Orca Net"
 #define AppPublisher "Arham"
 #define AppExeName "OrcaNet.exe"
 
@@ -48,7 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
-Name: "autostart"; Description: "Start OrcaNet with Windows (runs in the system tray)"; GroupDescription: "Startup:"
+Name: "autostart"; Description: "Start Orca Net with Windows (runs in the system tray)"; GroupDescription: "Startup:"
 
 [Files]
 Source: "..\dist\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -62,7 +62,9 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename:
 [Registry]
 ; Autostart: current user Run key (app ke apne "Start with Windows" jaisa hi).
 ; Uninstall par value khud hat jati hai.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "OrcaNet"; ValueData: """{app}\{#AppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Orca Net"; ValueData: """{app}\{#AppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+; Purana duplicate autostart ("OrcaNet") hatao — naam sirf "Orca Net"
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "OrcaNet"; Flags: deletevalue
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
@@ -81,6 +83,18 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM OrcaNet.exe /F', '',
        SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(800); // process band + single-instance mutex release ka waqt
+  // Purane tunnel services hatao: "Tunnel already installed and running"
+  // popup aur duplicate adapter (duplicate naam) dobara na aye. Naam sirf
+  // "Orca Net" rahega, app Connect par fresh tunnel banayegi.
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop "WireGuardTunnel$OrcaNet"', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'delete "WireGuardTunnel$OrcaNet"', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop "WireGuardTunnel$Orca Net"', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\sc.exe'), 'delete "WireGuardTunnel$Orca Net"', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(500);
   // Sirf tab saaf karo jab ye waqai purani OrcaNet install folder ho,
   // taake galti se kisi aur folder ki files na uren.
   if FileExists(ExpandConstant('{app}\OrcaNet.exe')) then
