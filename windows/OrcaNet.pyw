@@ -10,7 +10,7 @@ CONF_PATH = os.path.join(APP_DIR, "OrcaNet.conf")
 LOG_PATH = os.path.join(APP_DIR, "orcanet.log")
 LISTEN_PORT = 51820
 DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
-APP_VERSION = "1.6"
+APP_VERSION = "1.7"
 DOWNLOAD_PAGE = "https://arham-ai-studio.github.io/orcanet/"
 WG_CANDIDATES = [
     r"C:\Program Files\WireGuard\wireguard.exe",
@@ -255,6 +255,80 @@ def start_host_server(port=8080):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     threading.Thread(target=store.backup_loop, args=(60,), daemon=True).start()
     return httpd
+
+# --- Command relay: same-account device (Arham AI) ke commands chalao ---
+def _ram_gb():
+    try:
+        import ctypes
+        class MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        ms = MS(); ms.dwLength = ctypes.sizeof(MS)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+        return round(ms.ullTotalPhys / 1e9, 1), round(ms.ullAvailPhys / 1e9, 1)
+    except Exception:
+        return None, None
+
+def execute_command(cmd):
+    """Allowed commands: specs, storage, processes, screenshot, shell.
+    Sirf same-account device bhej sakta hai (server check karta hai),
+    har command Activity log me likha jata hai."""
+    ctype = str(cmd.get("type") or "").lower()
+    arg = str(cmd.get("arg") or "")
+    drive = (os.environ.get("SystemDrive", "C:") + "\\") if os.name == "nt" else "/"
+    if ctype == "storage":
+        u = shutil.disk_usage(drive)
+        return json.dumps({"drive": drive, "free_gb": round(u.free/1e9,1),
+                           "total_gb": round(u.total/1e9,1),
+                           "used_gb": round(u.used/1e9,1)})
+    if ctype == "specs":
+        total_ram, free_ram = _ram_gb()
+        u = shutil.disk_usage(drive)
+        return json.dumps({
+            "name": socket.gethostname(),
+            "os": f"{platform.system()} {platform.release()} {platform.version()}".strip(),
+            "processor": platform.processor() or os.environ.get("PROCESSOR_IDENTIFIER", ""),
+            "cpu_cores": os.cpu_count(),
+            "ram_total_gb": total_ram, "ram_free_gb": free_ram,
+            "storage_free_gb": round(u.free/1e9,1),
+            "storage_total_gb": round(u.total/1e9,1),
+            "app_version": APP_VERSION, "user": os.environ.get("USERNAME", "")})
+    if ctype == "processes":
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
+                                 capture_output=True, text=True, timeout=30,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            rows = []
+            for line in out.splitlines():
+                parts = [x.strip('"') for x in line.split('","')]
+                if len(parts) >= 5:
+                    rows.append({"name": parts[0], "pid": parts[1], "memory": parts[4]})
+            return json.dumps({"count": len(rows), "processes": rows[:80]})
+        out = subprocess.run(["ps", "aux"], capture_output=True, text=True, timeout=30).stdout
+        return out[:50000]
+    if ctype == "screenshot":
+        from PIL import ImageGrab
+        import io
+        img = ImageGrab.grab().convert("RGB")
+        if img.width > 960:
+            img = img.resize((960, int(img.height * 960 / img.width)))
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=55)
+        return json.dumps({"format": "jpeg", "width": img.width, "height": img.height,
+                           "base64": base64.b64encode(buf.getvalue()).decode()})
+    if ctype == "shell":
+        if not arg.strip():
+            raise ValueError("shell command is empty")
+        r = subprocess.run(arg, shell=True, capture_output=True, text=True,
+                           timeout=60,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return json.dumps({"command": arg, "returncode": r.returncode,
+                           "stdout": (r.stdout or "")[:100000],
+                           "stderr": (r.stderr or "")[:20000]})
+    raise ValueError(f"unknown command type: {ctype}")
 
 # --- GUI ---
 BG="#0a0d12"; CARD="#11151d"; CARD2="#1a2130"; BORDER="#232d3d"; TEXT="#ffffff"; MUTED="#9aa7b8"; ACCENT="#2dd4bf"; ACCENT_D="#14b8a6"; RED="#f87171"; GREEN="#34d399"; PILL_BG="#14532d"
@@ -511,6 +585,34 @@ def main():
             if state["stop"].wait(30):
                 return
 
+
+    def command_loop():
+        """Connect ke baad har 5 sec same-account commands poll karo."""
+        while not state["stop"].wait(5):
+            try:
+                s = state["s"]
+                if not s or not s.get("token"):
+                    continue
+                cmds = api(s["server"], "/api/commands", token=s["token"]).get("commands", [])
+                for cmd in cmds:
+                    who = f"{cmd.get('sender_name','?')} ({cmd.get('sender_ip','?')})"
+                    label = cmd.get("type", "?") + (f": {str(cmd.get('arg'))[:120]}" if cmd.get("arg") else "")
+                    root.after(0, lambda w=who, l=label: add_log(f"Command from {w}: {l}"))
+                    try:
+                        result = execute_command(cmd)
+                        api(s["server"], "/api/command-result",
+                            {"id": cmd["id"], "result": result}, token=s["token"])
+                        root.after(0, lambda w=who, l=label: add_log(f"Command done for {w}: {l}", GREEN))
+                    except Exception as e:
+                        try:
+                            api(s["server"], "/api/command-result",
+                                {"id": cmd["id"], "result": "", "error": str(e)}, token=s["token"])
+                        except Exception:
+                            pass
+                        root.after(0, lambda w=who, e=e: add_log(f"Command failed for {w}: {e}", RED))
+            except Exception:
+                pass
+
     def _conn_done(text):
         conn_busy["on"] = False
         connect_btn.config(state="normal", text=text)
@@ -564,6 +666,7 @@ def main():
             root.after(0, connected)
             state["stop"].clear()
             threading.Thread(target=heartbeat_loop, daemon=True).start()
+            threading.Thread(target=command_loop, daemon=True).start()
         except Exception as e:
             root.after(0, lambda e=e: (_conn_done("Connect"),
                                        say(f"❌ Could not connect: {e}", RED)))

@@ -6,7 +6,7 @@
 ; dusri copy nahi banegi. AppId kabhi change na karo.
 
 #ifndef AppVersion
-  #define AppVersion "1.6"
+  #define AppVersion "1.7"
 #endif
 #define AppName "OrcaNet"
 #define AppPublisher "Arham"
