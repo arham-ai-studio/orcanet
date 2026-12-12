@@ -10,7 +10,8 @@ CONF_PATH = os.path.join(APP_DIR, "OrcaNet.conf")
 LOG_PATH = os.path.join(APP_DIR, "orcanet.log")
 LISTEN_PORT = 51820
 DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
-APP_VERSION = "1.5"
+APP_VERSION = "1.6"
+DOWNLOAD_PAGE = "https://arham-ai-studio.github.io/orcanet/"
 WG_CANDIDATES = [
     r"C:\Program Files\WireGuard\wireguard.exe",
     r"C:\Program Files (x86)\WireGuard\wireguard.exe",
@@ -150,6 +151,28 @@ def api(server, path, data=None, token=None):
         if isinstance(e.reason, (TimeoutError, socket.timeout)) or "timed out" in str(e.reason).lower():
             raise RuntimeError("Server is taking too long. Please try again.")
         raise RuntimeError("Could not reach the server. Check your internet, wait 30 seconds, then try again.")
+
+def version_tuple(v):
+    """'1.10.2' -> (1, 10, 2). Ghalat hissa 0 samjho, crash kabhi nahi."""
+    parts = []
+    for p in str(v or "").strip().lstrip("vV").split("."):
+        digits = "".join(c for c in p if c.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts) or (0,)
+
+def is_newer(latest, current=APP_VERSION):
+    a, b = version_tuple(latest), version_tuple(current)
+    n = max(len(a), len(b))
+    return a + (0,) * (n - len(a)) > b + (0,) * (n - len(b))
+
+def check_update(server):
+    """Server se latest version lo. Return (latest, download_url, available)."""
+    r = api(server, "/api/version")
+    latest = str(r.get("version") or APP_VERSION)
+    url = str(r.get("download_url") or DOWNLOAD_PAGE)
+    if not url.startswith("https://"):
+        url = DOWNLOAD_PAGE  # sirf HTTPS download page khulega
+    return latest, url, is_newer(latest)
 
 def register(server, name, network_code=None, account_token=None):
     state = load_state()  # same key har dafa = server par aik hi device
@@ -582,7 +605,52 @@ def main():
         except Exception as e:
             say(f"Could not enable auto-start: {e}", RED)
     btn(left, "Start with Windows (background)", autostart, size=10).pack(fill="x", pady=(0,10), ipady=6)
+    # --- Update option (Boss order): startup auto-check + manual check ---
+    update_state = {"url": DOWNLOAD_PAGE, "busy": False}
+    def open_update():
+        add_log("Opening OrcaNet download page for update")
+        webbrowser.open(update_state["url"])
+    update_btn = btn(left, "⬇ Update available", open_update, primary=True, size=11)
+    # update_btn abhi pack nahi: sirf naya version mile to dikhega
+    def do_update_check(manual=False):
+        if update_state["busy"]:
+            return
+        update_state["busy"] = True
+        if manual:
+            check_btn.config(state="disabled", text="Checking...")
+        def done(latest, url, available, error=None):
+            update_state["busy"] = False
+            check_btn.config(state="normal", text=f"Check for updates (v{APP_VERSION})")
+            if error:
+                if manual:
+                    say(f"❌ Could not check for updates: {error}", RED)
+                else:
+                    add_log(f"Update check failed: {error}", RED)
+                return
+            update_state["url"] = url
+            if available:
+                update_btn.config(text=f"⬇ Update available: v{latest} — Download")
+                if not update_btn.winfo_ismapped():
+                    update_btn.pack(fill="x", pady=(0,10), ipady=8, before=check_btn)
+                say(f"⬇ Update available: OrcaNet v{latest}. Press the update button to download.", GREEN)
+            else:
+                update_btn.pack_forget()
+                if manual:
+                    say(f"✅ OrcaNet is up to date (v{APP_VERSION}).", GREEN)
+                else:
+                    add_log(f"OrcaNet is up to date (v{APP_VERSION})")
+        def work():
+            try:
+                latest, url, available = check_update(server_e.get().strip())
+                root.after(0, lambda: done(latest, url, available))
+            except Exception as e:
+                root.after(0, lambda e=e: done(None, None, False, error=e))
+        threading.Thread(target=work, daemon=True).start()
+    check_btn = btn(left, f"Check for updates (v{APP_VERSION})",
+                    lambda: do_update_check(manual=True), size=10)
+    check_btn.pack(fill="x", pady=(0,10), ipady=6)
     add_log("OrcaNet started")
+    do_update_check()  # startup par khud check, naya ho to button ajayega
     # Ad banner neeche, pic jaisa full-width strip
     ad = tk.Label(root, text="📣  OrcaNet — free forever", bg=CARD, fg=MUTED,
                   font=("Segoe UI", 11), cursor="hand2", pady=12,

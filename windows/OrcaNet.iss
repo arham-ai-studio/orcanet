@@ -6,7 +6,7 @@
 ; dusri copy nahi banegi. AppId kabhi change na karo.
 
 #ifndef AppVersion
-  #define AppVersion "1.5"
+  #define AppVersion "1.6"
 #endif
 #define AppName "OrcaNet"
 #define AppPublisher "Arham"
@@ -67,7 +67,27 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
-; Note: uninstall sirf program hatata hai. Account/device data
+[Code]
+// Dobara install (Boss order): pehle chalti OrcaNet band karo, phir purani
+// install folder ki saari files saaf karo, taake purani/gandi files na rahen.
+// %APPDATA%\OrcaNet data NAHI chhuta: wahi device entry reuse hoti hai,
+// duplicate device nahi banta.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  // Chalti hui OrcaNet (tray wali bhi) band karo, warna file lock hogi
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM OrcaNet.exe /F', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(800); // process band + single-instance mutex release ka waqt
+  // Sirf tab saaf karo jab ye waqai purani OrcaNet install folder ho,
+  // taake galti se kisi aur folder ki files na uren.
+  if FileExists(ExpandConstant('{app}\OrcaNet.exe')) then
+    DelTree(ExpandConstant('{app}'), False, True, True);
+end;
+
+// Note: uninstall sirf program hatata hai. Account/device data
 ; %APPDATA%\OrcaNet me rehta hai taake reinstall par wahi device
 ; entry reuse ho (duplicate na bane). Pura saaf karna ho to wo
 ; folder haath se delete karo.
