@@ -13,7 +13,7 @@ DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
 APP_NAME = "Orca Net"
 TUNNEL_NAME = "Orca Net"
 LEGACY_TUNNEL_NAME = "OrcaNet"
-APP_VERSION = "2.3"
+APP_VERSION = "2.4"
 DOWNLOAD_PAGE = "https://arham-ai-studio.github.io/orcanet/"
 WG_CANDIDATES = [
     r"C:\Program Files\WireGuard\wireguard.exe",
