@@ -35,7 +35,8 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 UninstallDisplayName={#AppName}
-UninstallDisplayIcon={app}\{#AppExeName}
+SetupIconFile=orcanet.ico
+UninstallDisplayIcon={app}\orcanet.ico
 VersionInfoVersion={#AppVersion}.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} Setup
@@ -51,11 +52,12 @@ Name: "autostart"; Description: "Start OrcaNet with Windows (runs in the system 
 
 [Files]
 Source: "..\dist\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "orcanet.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\orcanet.ico"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\orcanet.ico"; Tasks: desktopicon
 
 [Registry]
 ; Autostart: current user Run key (app ke apne "Start with Windows" jaisa hi).

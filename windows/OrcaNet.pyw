@@ -241,6 +241,8 @@ def main():
     ensure_app_dir()
     import tkinter as tk
     root = tk.Tk(); root.title("OrcaNet"); root.geometry("980x760"); root.minsize(900,700)
+    try: root.iconbitmap(resource_path("orcanet.ico"))  # taskbar/titlebar logo
+    except Exception: pass
     root.configure(bg=BG)
     state = {"s": None, "stop": threading.Event()}
     account = {"token": None, "email": None}
@@ -599,11 +601,14 @@ def main():
         try:
             import pystray
             from PIL import Image, ImageDraw
-            img = Image.new("RGB", (64, 64), "black")
-            d = ImageDraw.Draw(img)
-            d.ellipse([8, 20, 56, 48], fill="white")
-            d.polygon([(50, 34), (62, 22), (62, 46)], fill="white")
-            d.ellipse([18, 30, 24, 36], fill="black")
+            try:
+                img = Image.open(resource_path("orcanet.png")).convert("RGBA").resize((64, 64))
+            except Exception:
+                img = Image.new("RGB", (64, 64), "black")
+                d = ImageDraw.Draw(img)
+                d.ellipse([8, 20, 56, 48], fill="white")
+                d.polygon([(50, 34), (62, 22), (62, 46)], fill="white")
+                d.ellipse([18, 30, 24, 36], fill="black")
             def _open(icon, item):
                 root.after(0, lambda: (root.deiconify(), root.lift(), root.focus_force()))
             def _exit(icon, item):
