@@ -54,6 +54,18 @@ footer{border-top:2px solid #000;padding:24px 0 40px;color:#555;display:flex;jus
 </ol>
 </section>
 
+<section class="steps">
+<h2>Connect your Muse AI</h2>
+<ol>
+<li>Tell your Muse: <b>"Connect to OrcaNet"</b> — give it this server: <b>https://xyrodev.pythonanywhere.com</b></li>
+<li>Your Muse registers itself as a device and gives you a <b>6-character code</b> (for example <b>27D75A</b>).</li>
+<li>Open <b><a href="https://xyrodev.pythonanywhere.com/devices">xyrodev.pythonanywhere.com/devices</a></b> and login with the same email and password you use in the OrcaNet app.</li>
+<li>Under <b>"Add a device with a code"</b>, type the code your Muse gave you and press <b>Add device</b>.</li>
+<li>Done — your Muse now appears in your device list, <b>Online</b>, next to your PCs, and can reach them on your private network.</li>
+</ol>
+<p>For Muse / AI agents: register with <code>POST /api/register</code> {"name":"Your AI name","public_key":"&lt;WireGuard public key&gt;"}, keep the returned token, heartbeat with <code>POST /api/heartbeat</code> (Bearer token), then get your code from <code>POST /api/claim-code</code> (Bearer token) and give that code to your user.</p>
+</section>
+
 <section class="dark">
 <h2>Coming next</h2>
 <p>MagicDNS (connect by name, not IP) · Exit nodes · Subnet routes · Invite family &amp; team members · Android app. Built in the open, one feature at a time.</p>
