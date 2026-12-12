@@ -2,7 +2,8 @@ name: Build OrcaNet.exe
 
 # Laptop access band hai, is liye exe GitHub ke windows-latest runner par banti hai.
 # Zaroori repo files (parent ko upload karni hain agar repo me na hon):
-#   windows/OrcaNet.pyw, windows/OrcaNet.iss, server.py
+#   windows/OrcaNet.pyw, windows/OrcaNet.iss, windows/orcanet.ico,
+#   windows/orcanet.png, server.py
 # WireGuard binaries ka masla:
 #   vendor/wireguard.exe aur vendor/wg.exe repo me nahi hain (proprietary-ish
 #   redistribution check baki hai). Workflow official WireGuard installer
@@ -15,6 +16,8 @@ on:
     paths:
       - "windows/OrcaNet.pyw"
       - "windows/OrcaNet.iss"
+      - "windows/orcanet.ico"
+      - "windows/orcanet.png"
       - "server.py"
       - ".github/workflows/build-exe.yml"
 
@@ -51,10 +54,10 @@ jobs:
           if (Test-Path windows/vendor/wireguard.exe) { $extra += "--add-binary", "windows/vendor/wireguard.exe;vendor" }
           if (Test-Path windows/vendor/wg.exe) { $extra += "--add-binary", "windows/vendor/wg.exe;vendor" }
           if (-not $extra) { Write-Warning "WireGuard binaries NAHI mile - exe bina bundle ke ban rahi hai, PC par WireGuard installed chahiye hoga." }
-          python -m PyInstaller --onefile --windowed --name OrcaNet `
+          python -m PyInstaller --onefile --windowed --name OrcaNet --icon windows/orcanet.ico `
             --hidden-import pystray --hidden-import PIL `
             --hidden-import glob --hidden-import hashlib --hidden-import hmac --hidden-import http.server `
-            --add-data "server.py;." @extra windows/OrcaNet.pyw
+            --add-data "server.py;." --add-data "windows/orcanet.ico;." --add-data "windows/orcanet.png;." @extra windows/OrcaNet.pyw
 
       - name: Install Inno Setup
         shell: pwsh
