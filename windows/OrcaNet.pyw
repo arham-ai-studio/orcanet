@@ -13,7 +13,7 @@ DEFAULT_SERVER = "https://xyrodev.pythonanywhere.com"
 APP_NAME = "Orca Net"
 TUNNEL_NAME = "Orca Net"
 LEGACY_TUNNEL_NAME = "OrcaNet"
-APP_VERSION = "1.9"
+APP_VERSION = "2.0"
 DOWNLOAD_PAGE = "https://arham-ai-studio.github.io/orcanet/"
 WG_CANDIDATES = [
     r"C:\Program Files\WireGuard\wireguard.exe",
@@ -375,7 +375,7 @@ def main():
     try: root.iconbitmap(resource_path("orcanet.ico"))  # taskbar/titlebar logo
     except Exception: pass
     root.configure(bg=BG)
-    state = {"s": None, "stop": threading.Event(), "connected": False}
+    state = {"s": None, "stop": threading.Event(), "connected": False, "loops": False}
     account = {"token": None, "email": None}
 
     def card(parent, pady=(0,14)):
@@ -635,9 +635,21 @@ def main():
                 return
 
 
+    def _submit_result(s, payload):
+        for attempt in range(4):  # server disconnect par retry, result na khoye
+            try:
+                return api(s["server"], "/api/command-result", payload, token=s["token"])
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(2 * (attempt + 1))
+
     def command_loop():
-        """Connect ke baad har 5 sec same-account commands poll karo."""
-        while not state["stop"].wait(5):
+        """Connected par har 5 sec same-account commands poll karo.
+        Login ke bagair Connect nahi hota, is liye poll bhi sirf
+        Connect ke baad chalta hai (pehla poll foran)."""
+        last_err = [0]
+        while not state["stop"].is_set():
             try:
                 s = state["s"]
                 if not s or not s.get("token"):
@@ -649,18 +661,19 @@ def main():
                     root.after(0, lambda w=who, l=label: add_log(f"Command from {w}: {l}"))
                     try:
                         result = execute_command(cmd)
-                        api(s["server"], "/api/command-result",
-                            {"id": cmd["id"], "result": result}, token=s["token"])
+                        _submit_result(s, {"id": cmd["id"], "result": result})
                         root.after(0, lambda w=who, l=label: add_log(f"Command done for {w}: {l}", GREEN))
                     except Exception as e:
                         try:
-                            api(s["server"], "/api/command-result",
-                                {"id": cmd["id"], "result": "", "error": str(e)}, token=s["token"])
+                            _submit_result(s, {"id": cmd["id"], "result": "", "error": str(e)})
                         except Exception:
                             pass
                         root.after(0, lambda w=who, e=e: add_log(f"Command failed for {w}: {e}", RED))
-            except Exception:
-                pass
+            except Exception as e:
+                if time.time() - last_err[0] > 60:  # error chupao mat, log me dikhao
+                    last_err[0] = time.time()
+                    root.after(0, lambda e=e: add_log(f"Command poll error: {e}", RED))
+            state["stop"].wait(5)
 
     def _conn_done(text):
         conn_busy["on"] = False
@@ -712,6 +725,13 @@ def main():
         try:
             s = register(server_e.get().strip(), name_e.get().strip(), net_e.get().strip() or None, account["token"])
             state["s"] = s
+            # Heartbeat + command poll foran shuru (tunnel admin prompt
+            # ka wait na kare) — login ho chuka hai, Connect dabaya hai.
+            state["stop"].clear()
+            if not state["loops"]:
+                state["loops"] = True
+                threading.Thread(target=heartbeat_loop, daemon=True).start()
+                threading.Thread(target=command_loop, daemon=True).start()
             peers = refresh_peers()
             with open(CONF_PATH, "w") as f:
                 f.write(wg_config(s, peers))
@@ -735,16 +755,13 @@ def main():
                 _conn_done("Disconnect")
                 say(f"✅ Connected as {s['name']} · {s['ip']}", GREEN)
             root.after(0, connected)
-            state["stop"].clear()
-            threading.Thread(target=heartbeat_loop, daemon=True).start()
-            threading.Thread(target=command_loop, daemon=True).start()
         except Exception as e:
             root.after(0, lambda e=e: (_conn_done("Connect"),
                                        say(f"❌ Could not connect: {e}", RED)))
 
     def disconnect():
         try:
-            wg = find_wireguard(); state["stop"].set()
+            wg = find_wireguard(); state["stop"].set(); state["loops"] = False
             if wg:
                 for _name in (TUNNEL_NAME, LEGACY_TUNNEL_NAME):
                     if tunnel_service_state(_name):
